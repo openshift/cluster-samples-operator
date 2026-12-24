@@ -602,6 +602,10 @@ func buildBlockTestScenarios() []BlockTestScenario {
 func TestImageConfigBlocksImageStreamCreation(t *testing.T) {
 	h, _, _ := setup()
 	h.configclient = new(configv1client.ConfigV1Client)
+	originalGetImageConfig := getImageConfig
+	t.Cleanup(func() {
+		getImageConfig = originalGetImageConfig
+	})
 	testSecenarios := buildBlockTestScenarios()
 	for _, scenario := range testSecenarios {
 		getImageConfig = func(h *Handler) (*configv1.Image, error) {
@@ -1996,6 +2000,13 @@ func validate(succeed bool, err error, errstr string, cfg *v1.Config, statuses [
 
 func NewTestHandler() Handler {
 	h := Handler{}
+	getImageConfig = func(h *Handler) (*configv1.Image, error) {
+		return &configv1.Image{
+			Status: configv1.ImageStatus{
+				ImageStreamImportMode: configv1.ImportModeLegacy,
+			},
+		}, nil
+	}
 
 	h.initter = &fakeInClusterInitter{}
 

@@ -54,6 +54,7 @@ type Controller struct {
 	cfgMapWorkqueue workqueue.RateLimitingInterface
 
 	crInformer              cache.SharedIndexInformer
+	imageConfigInformer     cache.SharedIndexInformer
 	isInformer              cache.SharedIndexInformer
 	tInformer               cache.SharedIndexInformer
 	ocSecInformer           cache.SharedIndexInformer
@@ -150,6 +151,12 @@ func NewController() (*Controller, error) {
 	c.crInformer.AddEventHandler(c.crInformerEventHandler())
 	c.listers.Config = c.sampopInformerFactory.Samples().V1().Configs().Lister()
 
+	c.imageConfigInformer = c.configInformerFactory.Config().V1().Images().Informer()
+	if _, err := c.imageConfigInformer.AddEventHandler(c.imageConfigInformerEventHandler()); err != nil {
+		return nil, err
+	}
+	c.listers.ImageConfig = c.configInformerFactory.Config().V1().Images().Lister()
+
 	c.cfgMapInformer = c.cfgMapInformerFactory.Core().V1().ConfigMaps().Informer()
 	c.cfgMapInformer.AddEventHandler(c.configMapInformerEventHandler())
 	c.listers.ConfigMaps = c.cfgMapInformerFactory.Core().V1().ConfigMaps().Lister().ConfigMaps(sampopapi.OperatorNamespace)
@@ -195,6 +202,7 @@ func (c *Controller) Run(stopCh <-chan struct{}) error {
 		c.isInformer.HasSynced,
 		c.tInformer.HasSynced,
 		c.crInformer.HasSynced,
+		c.imageConfigInformer.HasSynced,
 		c.ocSecInformer.HasSynced,
 		c.clusterOperatorInformer.HasSynced,
 		c.cfgMapInformer.HasSynced) {
@@ -255,6 +263,33 @@ type crGetter struct{}
 
 func (g *crGetter) Get(c *Controller, key string) (runtime.Object, error) {
 	return c.listers.Config.Get(sampopapi.ConfigName)
+}
+
+func (c *Controller) imageConfigInformerEventHandler() cache.ResourceEventHandlerFuncs {
+	queueSamplesConfig := func(object interface{}) {
+		imageConfig := imageConfigFromObject(object)
+		if imageConfig == nil || imageConfig.Name != "cluster" {
+			return
+		}
+		c.crWorkqueue.Add(sampopapi.ConfigName)
+	}
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc:    queueSamplesConfig,
+		UpdateFunc: func(_, object interface{}) { queueSamplesConfig(object) },
+		DeleteFunc: queueSamplesConfig,
+	}
+}
+
+func imageConfigFromObject(object interface{}) *configv1.Image {
+	if imageConfig, ok := object.(*configv1.Image); ok {
+		return imageConfig
+	}
+	if tombstone, ok := object.(cache.DeletedFinalStateUnknown); ok {
+		if imageConfig, ok := tombstone.Obj.(*configv1.Image); ok {
+			return imageConfig
+		}
+	}
+	return nil
 }
 
 type ocSecretGetter struct{}

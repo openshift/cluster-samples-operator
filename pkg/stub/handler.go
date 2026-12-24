@@ -31,6 +31,7 @@ import (
 	v1 "github.com/openshift/api/samples/v1"
 	templatev1 "github.com/openshift/api/template/v1"
 	configv1client "github.com/openshift/client-go/config/clientset/versioned/typed/config/v1"
+	openshiftconfigv1lister "github.com/openshift/client-go/config/listers/config/v1"
 	imagev1client "github.com/openshift/client-go/image/clientset/versioned/typed/image/v1"
 	imagev1lister "github.com/openshift/client-go/image/listers/image/v1"
 	sampleclientv1 "github.com/openshift/client-go/samples/clientset/versioned/typed/samples/v1"
@@ -74,6 +75,7 @@ func NewSamplesOperatorHandler(kubeconfig *restclient.Config,
 	h.crdwrapper = crdWrapper
 
 	h.crdlister = listers.Config
+	h.imageconfiglister = listers.ImageConfig
 	h.streamlister = listers.ImageStreams
 	h.tplstore = listers.Templates
 	h.cfgsecretlister = listers.ConfigNamespaceSecrets
@@ -121,11 +123,12 @@ type Handler struct {
 	templateclientwrapper  TemplateClientWrapper
 	configmapclientwrapper ConfigMapClientWrapper
 
-	crdlister        configv1lister.ConfigLister
-	streamlister     imagev1lister.ImageStreamNamespaceLister
-	tplstore         templatev1lister.TemplateNamespaceLister
-	cfgsecretlister  corev1lister.SecretNamespaceLister
-	opersecretlister corev1lister.SecretNamespaceLister
+	crdlister         configv1lister.ConfigLister
+	imageconfiglister openshiftconfigv1lister.ImageLister
+	streamlister      imagev1lister.ImageStreamNamespaceLister
+	tplstore          templatev1lister.TemplateNamespaceLister
+	cfgsecretlister   corev1lister.SecretNamespaceLister
+	opersecretlister  corev1lister.SecretNamespaceLister
 
 	Fileimagegetter    ImageStreamFromFileGetter
 	Filetemplategetter TemplateFromFileGetter
@@ -314,7 +317,8 @@ func ShouldNotGoDegraded(err error) bool {
 	// for invalid, we special case this because that is what the imagestream apiserver endpoint
 	// returns if a registry is missing from the images allowed registry list, or is explicitly
 	// listed in the blocked registry list
-	return IsRetryableAPIError(err) || kerrors.IsConflict(err) || kerrors.IsInvalid(err)
+	return IsRetryableAPIError(err) || kerrors.IsConflict(err) || kerrors.IsInvalid(err) ||
+		errors.Is(err, errImageStreamImportModeUnavailable)
 }
 
 // this method assumes it is only called on initial cfg create, or if the Architecture array len == 0
@@ -367,6 +371,13 @@ func redHatRegistriesDomainFound(allowedDomains map[string]bool) bool {
 var getImageConfig = func(h *Handler) (*configv1.Image, error) {
 	// Extracting call to ConfigV1Client as a functor to simplify unit testing
 	return h.configclient.Images().Get(context.TODO(), "cluster", metav1.GetOptions{})
+}
+
+func getCachedImageConfig(h *Handler) (*configv1.Image, error) {
+	if h.imageconfiglister != nil {
+		return h.imageconfiglister.Get("cluster")
+	}
+	return getImageConfig(h)
 }
 
 func (h *Handler) imageConfigBlocksImageStreamCreation(name string) bool {
@@ -1152,14 +1163,17 @@ func (h *Handler) createSamples(cfg *v1.Config, updateIfPresent, registryChanged
 	// prior to any actual upserts
 	h.mapsMutex.Lock()
 	defer h.mapsMutex.Unlock()
+	if h.abortForDelete(cfg) {
+		return true, nil
+	}
 	imagestreams := []*imagev1.ImageStream{}
 	for _, fileName := range h.imagestreamFile {
 		if h.abortForDelete(cfg) {
 			return true, nil
 		}
-		imagestream, err := h.Fileimagegetter.Get(fileName)
-		if err != nil {
-			return false, err
+		imagestream, getErr := h.Fileimagegetter.Get(fileName)
+		if getErr != nil {
+			return false, getErr
 		}
 
 		// if unskippedStreams has >0 entries, then we are down this path to only upsert the streams
@@ -1175,6 +1189,14 @@ func (h *Handler) createSamples(cfg *v1.Config, updateIfPresent, registryChanged
 		}
 
 	}
+	var importMode configv1.ImportModeType
+	if len(imagestreams) > 0 {
+		mode, modeErr := h.imageStreamImportMode()
+		if modeErr != nil {
+			return false, modeErr
+		}
+		importMode = mode
+	}
 	for _, imagestream := range imagestreams {
 		if h.abortForDelete(cfg) {
 			return true, nil
@@ -1184,7 +1206,7 @@ func (h *Handler) createSamples(cfg *v1.Config, updateIfPresent, registryChanged
 			return false, err
 		}
 
-		if err == nil && !updateIfPresent {
+		if err == nil && !updateIfPresent && imageStreamImportModeMatches(imagestream, is, importMode) {
 			continue
 		}
 
@@ -1195,9 +1217,9 @@ func (h *Handler) createSamples(cfg *v1.Config, updateIfPresent, registryChanged
 		if is != nil {
 			is = is.DeepCopy()
 		}
-		err = h.upsertImageStream(imagestream, is, cfg)
-		if err != nil {
-			return false, err
+		upsertErr := h.upsertImageStream(imagestream, is, cfg, importMode)
+		if upsertErr != nil {
+			return false, upsertErr
 		}
 	}
 

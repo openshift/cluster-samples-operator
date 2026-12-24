@@ -4,8 +4,13 @@ import (
 	"testing"
 	"time"
 
+	configv1 "github.com/openshift/api/config/v1"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
+	cache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 )
 
 func TestConfigNamespaceSecretInformerScopesListAndWatch(t *testing.T) {
@@ -50,5 +55,33 @@ func TestConfigNamespaceSecretInformerScopesListAndWatch(t *testing.T) {
 		case <-deadline:
 			t.Fatal("informer did not list and watch the pull-secret")
 		}
+	}
+}
+
+func TestImageConfigInformerEventHandler(t *testing.T) {
+	controller := &Controller{
+		crWorkqueue: workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "test"),
+	}
+	eventHandler := controller.imageConfigInformerEventHandler()
+
+	eventHandler.AddFunc(&configv1.Image{ObjectMeta: metav1.ObjectMeta{Name: "not-cluster"}})
+	if controller.crWorkqueue.Len() != 0 {
+		t.Fatal("non-cluster image config queued a samples config reconcile")
+	}
+
+	eventHandler.AddFunc(&configv1.Image{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}})
+	if controller.crWorkqueue.Len() != 1 {
+		t.Fatal("cluster image config did not queue a samples config reconcile")
+	}
+
+	deleteController := &Controller{
+		crWorkqueue: workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "test-delete"),
+	}
+	deleteEventHandler := deleteController.imageConfigInformerEventHandler()
+	deleteEventHandler.DeleteFunc(cache.DeletedFinalStateUnknown{
+		Obj: &configv1.Image{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}},
+	})
+	if deleteController.crWorkqueue.Len() != 1 {
+		t.Fatal("cluster image config tombstone did not queue a samples config reconcile")
 	}
 }
