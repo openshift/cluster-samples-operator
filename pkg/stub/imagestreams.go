@@ -2,6 +2,7 @@ package stub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,12 +14,15 @@ import (
 	kapis "k8s.io/apimachinery/pkg/apis/meta/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
 	v1 "github.com/openshift/api/samples/v1"
 
 	"github.com/openshift/cluster-samples-operator/pkg/metrics"
 	"github.com/openshift/cluster-samples-operator/pkg/util"
 )
+
+var errImageStreamImportModeUnavailable = errors.New("image stream import mode is not yet available")
 
 func (h *Handler) processImageStreamWatchEvent(is *imagev1.ImageStream, deleted bool) error {
 	cfg, filePath, doUpsert, err := h.prepSamplesWatchEvent("imagestream", is.Name, is.Annotations, deleted)
@@ -97,7 +101,11 @@ func (h *Handler) processImageStreamWatchEvent(is *imagev1.ImageStream, deleted 
 	if is != nil {
 		is = is.DeepCopy()
 	}
-	err = h.upsertImageStream(imagestream, is, cfg)
+	importMode, err := h.imageStreamImportMode()
+	if err != nil {
+		return err
+	}
+	err = h.upsertImageStream(imagestream, is, cfg, importMode)
 	if err != nil {
 		if kerrors.IsAlreadyExists(err) {
 			// it the main loop created, we will let it set the image change reason field
@@ -124,7 +132,7 @@ func (h *Handler) processImageStreamWatchEvent(is *imagev1.ImageStream, deleted 
 	return nil
 }
 
-func (h *Handler) upsertImageStream(imagestreamInOperatorImage, imagestreamInCluster *imagev1.ImageStream, opcfg *v1.Config) error {
+func (h *Handler) upsertImageStream(imagestreamInOperatorImage, imagestreamInCluster *imagev1.ImageStream, opcfg *v1.Config, importMode configv1.ImportModeType) error {
 	// whether we are now skipping this imagestream, or are upserting it, remove any prior import errors;
 	// in the skip case, we don't want errors to a now skipped stream blocking availability status; in the upsert
 	// case, any errors will cause the imagestream controller to attempt another image import
@@ -163,6 +171,7 @@ func (h *Handler) upsertImageStream(imagestreamInOperatorImage, imagestreamInClu
 	}
 	imagestreamInOperatorImage.Labels[v1.SamplesManagedLabel] = "true"
 	imagestreamInOperatorImage.Annotations[v1.SamplesVersionAnnotation] = h.version
+	applyImageStreamImportMode(imagestreamInOperatorImage, importMode)
 
 	if imagestreamInCluster == nil {
 		_, err := h.imageclientwrapper.Create(imagestreamInOperatorImage)
@@ -213,6 +222,44 @@ func (h *Handler) upsertImageStream(imagestreamInOperatorImage, imagestreamInClu
 	}
 	logrus.Printf("updated imagestream %s", imagestreamInCluster.Name)
 	return nil
+}
+
+func (h *Handler) imageStreamImportMode() (configv1.ImportModeType, error) {
+	imageConfig, err := getCachedImageConfig(h)
+	if err != nil {
+		if kerrors.IsNotFound(err) {
+			return "", errImageStreamImportModeUnavailable
+		}
+		return "", err
+	}
+	if imageConfig == nil {
+		return "", errImageStreamImportModeUnavailable
+	}
+	importMode := imageConfig.Status.ImageStreamImportMode
+	if importMode != configv1.ImportModeLegacy && importMode != configv1.ImportModePreserveOriginal {
+		return "", errImageStreamImportModeUnavailable
+	}
+	return importMode, nil
+}
+
+func applyImageStreamImportMode(imageStream *imagev1.ImageStream, importMode configv1.ImportModeType) {
+	for index := range imageStream.Spec.Tags {
+		imageStream.Spec.Tags[index].ImportPolicy.ImportMode = imagev1.ImportModeType(importMode)
+	}
+}
+
+func imageStreamImportModeMatches(payload, existing *imagev1.ImageStream, importMode configv1.ImportModeType) bool {
+	existingTags := make(map[string]imagev1.TagReference, len(existing.Spec.Tags))
+	for _, tag := range existing.Spec.Tags {
+		existingTags[tag.Name] = tag
+	}
+	for _, tag := range payload.Spec.Tags {
+		existingTag, found := existingTags[tag.Name]
+		if !found || existingTag.ImportPolicy.ImportMode != imagev1.ImportModeType(importMode) {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) updateDockerPullSpec(oldies []string, imagestream *imagev1.ImageStream, opcfg *v1.Config) {

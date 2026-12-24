@@ -40,7 +40,8 @@ func importTag(stream *imagev1.ImageStream, tag string) (*imagev1.ImageStreamImp
 	}
 
 	// and create accompanying ImageStreamImport
-	return newImageStreamImportTags(stream, map[string]string{tag: existing.From.Name}), nil
+	importMode := existing.ImportPolicy.ImportMode
+	return newImageStreamImportTags(stream, map[string]string{tag: existing.From.Name}, importMode), nil
 }
 
 func followTagReferenceV1(stream *imagev1.ImageStream, tag string) (finalTag string, ref *imagev1.TagReference, multiple bool, err error) {
@@ -80,7 +81,7 @@ func followTagReferenceV1(stream *imagev1.ImageStream, tag string) (finalTag str
 	}
 }
 
-func newImageStreamImportTags(stream *imagev1.ImageStream, tags map[string]string) *imagev1.ImageStreamImport {
+func newImageStreamImportTags(stream *imagev1.ImageStream, tags map[string]string, importMode imagev1.ImportModeType) *imagev1.ImageStreamImport {
 	isi := newImageStreamImport(stream)
 	for tag, from := range tags {
 		var insecure, scheduled bool
@@ -105,8 +106,9 @@ func newImageStreamImportTags(stream *imagev1.ImageStream, tags map[string]strin
 			},
 			To: &corev1.LocalObjectReference{Name: tag},
 			ImportPolicy: imagev1.TagImportPolicy{
-				Insecure:  insecure,
-				Scheduled: scheduled,
+				Insecure:   insecure,
+				Scheduled:  scheduled,
+				ImportMode: importMode,
 			},
 			ReferencePolicy: getReferencePolicy(),
 		})
